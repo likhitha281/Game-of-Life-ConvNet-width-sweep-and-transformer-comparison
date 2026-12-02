@@ -27,3 +27,12 @@ python plot_sweep.py                        # -> figures/width_sweep.png
 - whole-board accuracy: board counts only if every cell is right (the strict one we report)
 - generalization grid: board sizes 32/64/128 x densities 0.1/0.3/0.5/0.7
 - rollout: 10 steps feeding the model its own predictions
+
+## Live simulator (GitHub Pages)
+`docs/` is a static site: the true Game of Life next to the trained ConvNets and transformer, all running in the browser
+(`docs/engine.js` re-implements the models in JavaScript; `docs/models.js` holds the exported weights).
+
+```bash
+python export_weights.py        # regenerates docs/models.js from runs/ (needs the trained models)
+```
+To preview locally, open `docs/index.html` in a browser. To publish: GitHub repo -> Settings -> Pages -> Deploy from a branch -> `main` / `/docs`.

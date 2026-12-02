@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Game of Life: true rule vs learned models</title>
+<style>
+:root{--bg:#fafafa;--fg:#1a1a1a;--card:#fff;--line:#d8d8d8;--muted:#666;}
+@media (prefers-color-scheme: dark){:root{--bg:#16171a;--fg:#e8e8e8;--card:#202226;--line:#3a3d44;--muted:#9aa0a6;}}
+body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--fg);margin:0;padding:16px;}
+h1{font-size:20px;margin:0 0 4px;} h3{font-size:14px;margin:12px 0 4px;}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0;}
+.bar label{font-size:13px;color:var(--muted);}
+button{padding:6px 12px;border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:6px;cursor:pointer;font-size:13px;}
+button:hover{border-color:#888;}
+input[type=number]{width:56px;}
+#status{font-size:13px;color:var(--muted);min-height:18px;margin-bottom:6px;}
+.row{margin:12px 0;} .rowlabel{font-weight:600;font-size:14px;margin-bottom:4px;}
+.panels{display:flex;flex-wrap:wrap;gap:12px;}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px;}
+.ptitle{font-size:13px;font-weight:600;padding-left:6px;margin-bottom:2px;}
+.sub{font-size:11px;color:var(--muted);padding-left:6px;margin-bottom:6px;max-width:220px;}
+canvas{display:block;cursor:crosshair;border-radius:4px;}
+.metric{font-size:12px;color:var(--muted);margin-top:6px;}
+.charts{display:flex;flex-wrap:wrap;gap:20px;margin-top:8px;}
+.charts canvas{background:var(--card);border:1px solid var(--line);border-radius:6px;cursor:default;}
+.hint{font-size:12px;color:var(--muted);max-width:760px;line-height:1.5;}
+</style>
+</head>
+<body>
+<h1>Game of Life: true rule vs learned models</h1>
+<div class="hint">Every panel starts from the same board. The true panel follows the real rule; each model panel feeds on its own predictions (autoregressive), so errors can build up. Wrong cells are red. Everything runs in your browser, with no server.</div>
+<div class="bar">
+  <button id="play">Play</button>
+  <button id="stepbtn">Step</button>
+  <label>speed <input id="speed" type="range" min="1" max="20" value="5"> <span id="speedv">5</span> steps/s</label>
+  <button id="random">Random</button>
+  <label>density <input id="density" type="number" min="0.05" max="0.95" step="0.05" value="0.3"></label>
+  <button id="clear">Clear</button>
+  <button id="glider">Glider</button>
+  <button id="resync">Resync models</button>
+</div>
+<div class="bar">
+  <button id="perturb">Perturb</button>
+  <label>flip <input id="pn" type="number" min="1" max="50" value="3"> cells</label>
+  <button id="branch">Branch</button>
+  <button id="unbranch">Remove branch</button>
+  <span class="hint">Click or drag on any panel to draw/erase (applies to that timeline). Branch copies timeline A into B; edit B, then compare how far the true rule and each model diverge.</span>
+</div>
+<div id="status"></div>
+<div id="boards"></div>
+<div class="charts">
+  <div><h3>Error vs the true rule (timeline A)</h3><canvas id="errchart" width="520" height="220"></canvas></div>
+  <div><h3>Divergence between branches A and B</h3><canvas id="divchart" width="520" height="220"></canvas></div>
+</div>
+<script src="models.js"></script>
+<script src="engine.js"></script>
+<script>
+"use strict";
+const PALETTE = ["#111111", "#1e88e5", "#fb8c00", "#8e24aa", "#43a047", "#e53935"];
+let SIZE = 16, CELL = 14, NAMES = ["true"], INFO = {};
+let timelines = [], canvases = [], metricsEls = [], PREPARED = {};
+let errHist = {}, divHist = {}, lastMs = {}, stepCount = 0;
+let playing = false, busy = false, timer = null, painting = null;
+
+const $ = id => document.getElementById(id);
+const setStatus = s => { $("status").textContent = s; };
+const newBoard = () => new Uint8Array(SIZE * SIZE);
+function randomBoard(d) { const b = newBoard(); for (let i = 0; i < b.length; i++) b[i] = Math.random() < d ? 1 : 0; return b; }
+function makeTimeline(board) { const boards = {}; for (const n of NAMES) boards[n] = Uint8Array.from(board); return { boards }; }
+function copyTimeline(tl) { const boards = {}; for (const n of NAMES) boards[n] = Uint8Array.from(tl.boards[n]); return { boards }; }
+function resetHistories() { for (const n of NAMES) { errHist[n] = []; divHist[n] = []; } stepCount = 0; }
+function to2D(b) { const rows = []; for (let y = 0; y < SIZE; y++) rows.push(Array.from(b.subarray(y * SIZE, (y + 1) * SIZE))); return rows; }
+
+function buildUI() {
+  const root = $("boards"); root.innerHTML = ""; canvases = []; metricsEls = [];
+  timelines.forEach((tl, t) => {
+    const row = document.createElement("div"); row.className = "row";
+    const lab = document.createElement("div"); lab.className = "rowlabel";
+    lab.textContent = t === 0 ? "Timeline A" : "Timeline B (branch)";
+    row.appendChild(lab);
+    const panels = document.createElement("div"); panels.className = "panels";
+    canvases[t] = {}; metricsEls[t] = {};
+    NAMES.forEach((n, k) => {
+      const card = document.createElement("div"); card.className = "card";
+      const title = document.createElement("div"); title.className = "ptitle";
+      title.textContent = n === "true" ? "true rule" : n;
+      title.style.borderLeft = "4px solid " + PALETTE[k % PALETTE.length];
+      const sub = document.createElement("div"); sub.className = "sub";
+      sub.textContent = n === "true" ? "exact Game of Life rule" : (INFO[n] || "");
+      const cv = document.createElement("canvas"); cv.width = cv.height = SIZE * CELL;
+      const m = document.createElement("div"); m.className = "metric";
+      card.appendChild(title); card.appendChild(sub); card.appendChild(cv); card.appendChild(m);
+      panels.appendChild(card);
+      canvases[t][n] = cv; metricsEls[t][n] = m;
+      attachMouse(cv, t);
+    });
+    row.appendChild(panels); root.appendChild(row);
+  });
+  timelines.forEach((_, t) => draw(t));
+}
+
+function cellAt(cv, e) {
+  const r = cv.getBoundingClientRect();
+  const x = Math.floor((e.clientX - r.left) * cv.width / r.width / CELL);
+  const y = Math.floor((e.clientY - r.top) * cv.height / r.height / CELL);
+  if (x < 0 || y < 0 || x >= SIZE || y >= SIZE) return -1;
+  return y * SIZE + x;
+}
+function setCell(t, i, val) { for (const n of NAMES) timelines[t].boards[n][i] = val; draw(t); }
+function attachMouse(cv, t) {
+  cv.addEventListener("mousedown", e => {
+    const i = cellAt(cv, e); if (i < 0) return;
+    const val = 1 - timelines[t].boards["true"][i];
+    painting = { t: t, val: val }; setCell(t, i, val); e.preventDefault();
+  });
+  cv.addEventListener("mousemove", e => {
+    if (!painting || painting.t !== t) return;
+    const i = cellAt(cv, e); if (i >= 0) setCell(t, i, painting.val);
+  });
+}
+window.addEventListener("mouseup", () => { painting = null; });
+
+function draw(t) {
+  const tl = timelines[t], N = SIZE * SIZE, truth = tl.boards["true"];
+  for (const n of NAMES) {
+    const cv = canvases[t][n], ctx = cv.getContext("2d"), b = tl.boards[n];
+    ctx.fillStyle = "#cfcfcf"; ctx.fillRect(0, 0, cv.width, cv.height);
+    let wrong = 0, alive = 0;
+    for (let y = 0; y < SIZE; y++) for (let x = 0; x < SIZE; x++) {
+      const i = y * SIZE + x, v = b[i];
+      const bad = n !== "true" && v !== truth[i];
+      if (bad) wrong++;
+      if (v) alive++;
+      ctx.fillStyle = bad ? "#e53935" : (v ? "#111111" : "#ffffff");
+      ctx.fillRect(x * CELL + 1, y * CELL + 1, CELL - 1, CELL - 1);
+    }
+    const el = metricsEls[t][n];
+    if (n === "true") el.textContent = "alive cells: " + alive;
+    else {
+      const ms = lastMs[n];
+      el.textContent = "wrong cells: " + wrong + " (" + (100 * wrong / N).toFixed(1) + "%)" +
+        (ms !== undefined ? " \u00b7 " + ms.toFixed(1) + " ms/step" : "");
+    }
+  }
+}
+
+function record() {
+  const N = SIZE * SIZE, a = timelines[0].boards;
+  for (const n of NAMES) {
+    if (n !== "true") { let w = 0; for (let i = 0; i < N; i++) if (a[n][i] !== a["true"][i]) w++; errHist[n].push(w / N); }
+    if (timelines.length > 1) { const b = timelines[1].boards; let h = 0; for (let i = 0; i < N; i++) if (a[n][i] !== b[n][i]) h++; divHist[n].push(h / N); }
+  }
+}
+
+function drawChart(cv, hist, names) {
+  const ctx = cv.getContext("2d"), W = cv.width, H = cv.height, pad = 34;
+  ctx.clearRect(0, 0, W, H);
+  let maxLen = 1, maxV = 0.05;
+  for (const n of names) { maxLen = Math.max(maxLen, hist[n].length); for (const v of hist[n]) maxV = Math.max(maxV, v); }
+  ctx.strokeStyle = "#888"; ctx.fillStyle = "#888"; ctx.font = "11px system-ui"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(pad, 6); ctx.lineTo(pad, H - pad + 4); ctx.lineTo(W - 6, H - pad + 4); ctx.stroke();
+  ctx.fillText((100 * maxV).toFixed(0) + "%", 2, 14); ctx.fillText("0%", 10, H - pad + 4);
+  ctx.fillText("steps: " + maxLen, W - 80, H - pad + 18);
+  names.forEach(n => {
+    const k = NAMES.indexOf(n), h = hist[n]; if (!h.length) return;
+    ctx.strokeStyle = PALETTE[k % PALETTE.length]; ctx.lineWidth = 2; ctx.beginPath();
+    h.forEach((v, i) => {
+      const x = pad + (W - pad - 8) * (maxLen > 1 ? i / (maxLen - 1) : 0);
+      const y = (H - pad + 4) - (H - pad - 6) * (v / maxV);
+      if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+    });
+    ctx.stroke();
+  });
+  names.forEach((n, j) => {
+    const k = NAMES.indexOf(n);
+    ctx.fillStyle = PALETTE[k % PALETTE.length]; ctx.fillRect(pad + 8 + j * 110, H - pad + 22, 10, 10);
+    ctx.fillStyle = "#888"; ctx.fillText(n, pad + 22 + j * 110, H - pad + 31);
+  });
+}
+function drawCharts() {
+  drawChart($("errchart"), errHist, NAMES.filter(n => n !== "true"));
+  drawChart($("divchart"), divHist, NAMES);
+}
+
+async function stepOnce() {
+  if (busy) return false;
+  busy = true;
+  try {
+    const ms = {};
+    for (const n of NAMES) {
+      const t0 = performance.now();
+      for (const tl of timelines) {
+        tl.boards[n] = n === "true" ? LifeEngine.trueStep(tl.boards[n], SIZE) : LifeEngine.predict(PREPARED[n], tl.boards[n], SIZE);
+      }
+      ms[n] = performance.now() - t0;
+    }
+    lastMs = ms; stepCount++;
+    record(); timelines.forEach((_, t) => draw(t)); drawCharts();
+    setStatus("step " + stepCount);
+    return true;
+  } catch (err) {
+    setStatus("Error: " + err.message); pause(); return false;
+  } finally { busy = false; }
+}
+
+function pause() { playing = false; $("play").textContent = "Play"; clearTimeout(timer); }
+async function loop() {
+  if (!playing) return;
+  await stepOnce();
+  if (playing) timer = setTimeout(loop, 1000 / Number($("speed").value));
+}
+function play() { if (playing) return; playing = true; $("play").textContent = "Pause"; loop(); }
+
+function resetTo(board) {
+  timelines = [makeTimeline(board)]; resetHistories(); lastMs = {}; buildUI(); drawCharts();
+}
+$("play").onclick = () => { playing ? pause() : play(); };
+$("stepbtn").onclick = () => { pause(); stepOnce(); };
+$("speed").oninput = e => { $("speedv").textContent = e.target.value; };
+$("random").onclick = () => resetTo(randomBoard(Number($("density").value) || 0.3));
+$("clear").onclick = () => resetTo(newBoard());
+$("glider").onclick = () => {
+  const b = newBoard();
+  for (const [r, c] of [[0, 1], [1, 2], [2, 0], [2, 1], [2, 2]]) b[(r + 1) * SIZE + (c + 1)] = 1;
+  resetTo(b);
+};
+$("resync").onclick = () => {
+  timelines.forEach((tl, t) => { for (const n of NAMES) if (n !== "true") tl.boards[n] = Uint8Array.from(tl.boards["true"]); draw(t); });
+};
+$("perturb").onclick = () => {
+  const t = timelines.length - 1, k = Math.min(Number($("pn").value) || 1, SIZE * SIZE);
+  const picked = new Set(); while (picked.size < k) picked.add(Math.floor(Math.random() * SIZE * SIZE));
+  for (const i of picked) setCell(t, i, 1 - timelines[t].boards["true"][i]);
+};
+$("branch").onclick = () => {
+  timelines = [timelines[0], copyTimeline(timelines[0])];
+  for (const n of NAMES) divHist[n] = [0];
+  buildUI(); drawCharts();
+};
+$("unbranch").onclick = () => {
+  timelines = [timelines[0]]; for (const n of NAMES) divHist[n] = [];
+  buildUI(); drawCharts();
+};
+
+(async function init() {
+  try {
+    const j = window.LIFE_MODELS; if (!j) throw new Error("models.js is missing (run export_weights.py)");
+    SIZE = j.size; CELL = Math.max(4, Math.floor(224 / SIZE));
+    NAMES = ["true"].concat(j.models.map(m => m.name));
+    INFO = {}; PREPARED = {}; j.models.forEach(m => { INFO[m.name] = m.info; PREPARED[m.name] = LifeEngine.prepare(m.spec); });
+    resetHistories();
+    timelines = [makeTimeline(randomBoard(0.3))];
+    buildUI(); drawCharts(); setStatus("ready: press Play or Step");
+  } catch (e) { setStatus("Could not load the models: " + e.message); }
+})();
+</script>
+</body>
+</html>
