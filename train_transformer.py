@@ -35,11 +35,12 @@ def evaluate(model, size, density, n=256, seed=123, device="cpu", chunk=32):
 
 def run(d_model=64, heads=4, layers=3, pos="sin", steps=5000, batch=64, lr=1e-3,
         warmup=300, train_size=16, density_lo=0.2, density_hi=0.5, seed=0,
-        out_dir=None, device=None, log_every=250, verbose=True):
+        out_dir=None, device=None, log_every=250, verbose=True, local=False):
     device = device or get_device()
-    out_dir = out_dir or f"runs/transformer/{pos}_s{seed}"
+    tag = pos + ("_local" if local else "")
+    out_dir = out_dir or f"runs/transformer/{tag}_s{seed}"
     torch.manual_seed(seed)
-    model = LifeTransformer(d_model, heads, layers, pos=pos).to(device)
+    model = LifeTransformer(d_model, heads, layers, pos=pos, local=local).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.0)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / warmup))
     mid, history, t0 = (density_lo + density_hi) / 2, [], time.time()
@@ -55,7 +56,7 @@ def run(d_model=64, heads=4, layers=3, pos="sin", steps=5000, batch=64, lr=1e-3,
             cell, board = evaluate(model, train_size, mid, n=128, device=device)
             history.append(dict(step=step, loss=loss.item(), val_cell=cell, val_board=board))
             if verbose:
-                print(f"transformer pos={pos} step {step:>6} loss {loss.item():.4f} "
+                print(f"transformer pos={pos} local={local} step {step:>6} loss {loss.item():.4f} "
                       f"cell {cell:.4f} board {board:.3f} ({time.time()-t0:.0f}s)", flush=True)
 
     grid = {}
@@ -63,7 +64,7 @@ def run(d_model=64, heads=4, layers=3, pos="sin", steps=5000, batch=64, lr=1e-3,
         for dens in (0.1, 0.3, 0.5, 0.7):
             cell, board = evaluate(model, size, dens, device=device)
             grid[f"{size}_{dens}"] = dict(cell=cell, board=board)
-    result = dict(model="transformer", pos=pos, d_model=d_model, heads=heads, layers=layers,
+    result = dict(model="transformer", pos=pos, local=local, d_model=d_model, heads=heads, layers=layers,
                   seed=seed, steps=steps, params=count_params(model), history=history,
                   grid=grid, train_size=train_size)
     out = Path(out_dir)
@@ -85,8 +86,9 @@ if __name__ == "__main__":
     p.add_argument("--train_size", type=int, default=16)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out_dir", default=None)
+    p.add_argument("--local", action="store_true", help="attention limited to each cell's 3x3 neighborhood")
     a = p.parse_args()
     r = run(a.d_model, a.heads, a.layers, a.pos, a.steps, a.batch, a.lr,
-            train_size=a.train_size, seed=a.seed, out_dir=a.out_dir)
+            train_size=a.train_size, seed=a.seed, out_dir=a.out_dir, local=a.local)
     print("16x16 @0.3 board acc:", r["grid"]["16_0.3"]["board"],
           "| 32x32 @0.3 board acc:", r["grid"]["32_0.3"]["board"])
