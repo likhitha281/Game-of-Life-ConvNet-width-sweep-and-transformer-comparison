@@ -35,12 +35,12 @@ def evaluate(model, size, density, n=256, seed=123, device="cpu", chunk=32):
 
 def run(d_model=64, heads=4, layers=3, pos="sin", steps=5000, batch=64, lr=1e-3,
         warmup=300, train_size=16, density_lo=0.2, density_hi=0.5, seed=0,
-        out_dir=None, device=None, log_every=250, verbose=True, local=False):
+        out_dir=None, device=None, log_every=250, verbose=True, local=False, radius=1):
     device = device or get_device()
-    tag = pos + ("_local" if local else "")
+    tag = pos + (("_local" + ("" if radius == 1 else f"_r{radius}")) if local else "")
     out_dir = out_dir or f"runs/transformer/{tag}_s{seed}"
     torch.manual_seed(seed)
-    model = LifeTransformer(d_model, heads, layers, pos=pos, local=local).to(device)
+    model = LifeTransformer(d_model, heads, layers, pos=pos, local=local, radius=radius).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.0)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / warmup))
     mid, history, t0 = (density_lo + density_hi) / 2, [], time.time()
@@ -64,7 +64,7 @@ def run(d_model=64, heads=4, layers=3, pos="sin", steps=5000, batch=64, lr=1e-3,
         for dens in (0.1, 0.3, 0.5, 0.7):
             cell, board = evaluate(model, size, dens, device=device)
             grid[f"{size}_{dens}"] = dict(cell=cell, board=board)
-    result = dict(model="transformer", pos=pos, local=local, d_model=d_model, heads=heads, layers=layers,
+    result = dict(model="transformer", pos=pos, local=local, radius=radius if local else None, d_model=d_model, heads=heads, layers=layers,
                   seed=seed, steps=steps, params=count_params(model), history=history,
                   grid=grid, train_size=train_size)
     out = Path(out_dir)
@@ -86,9 +86,11 @@ if __name__ == "__main__":
     p.add_argument("--train_size", type=int, default=16)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out_dir", default=None)
+    p.add_argument("--radius", type=int, default=None, help="local attention radius (implies --local): 0=self only, 1=3x3, 2=5x5, ...")
     p.add_argument("--local", action="store_true", help="attention limited to each cell's 3x3 neighborhood")
     a = p.parse_args()
     r = run(a.d_model, a.heads, a.layers, a.pos, a.steps, a.batch, a.lr,
-            train_size=a.train_size, seed=a.seed, out_dir=a.out_dir, local=a.local)
+            train_size=a.train_size, seed=a.seed, out_dir=a.out_dir,
+            local=a.local or a.radius is not None, radius=a.radius if a.radius is not None else 1)
     print("16x16 @0.3 board acc:", r["grid"]["16_0.3"]["board"],
           "| 32x32 @0.3 board acc:", r["grid"]["32_0.3"]["board"])
